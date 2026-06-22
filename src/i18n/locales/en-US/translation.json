@@ -1,0 +1,70 @@
+{
+  "nav": {
+    "findings": "Findings",
+    "accounts": "Accounts",
+    "identities": "Identities",
+    "auditLog": "Audit Log"
+  },
+  "findings": {
+    "title": "Cloud Findings",
+    "subtitle": "CSPM findings across your cloud infrastructure",
+    "empty": "No findings detected",
+    "emptyDescription": "Your cloud environment looks clean, or no scans have run yet.",
+    "columns": {
+      "title": "Finding",
+      "severity": "Severity",
+      "status": "Status",
+      "resource": "Resource",
+      "provider": "Provider",
+      "region": "Region",
+      "detectedAt": "Detected"
+    }
+  },
+  "accounts": {
+    "title": "Cloud Accounts",
+    "subtitle": "Connected cloud provider accounts",
+    "empty": "No accounts connected",
+    "emptyDescription": "Connect a cloud account to start scanning.",
+    "columns": {
+      "displayName": "Account",
+      "provider": "Provider",
+      "accountId": "Account ID",
+      "status": "Status",
+      "regions": "Regions",
+      "lastScanned": "Last Scanned"
+    }
+  },
+  "identities": {
+    "title": "Cloud Identities",
+    "subtitle": "IAM users, roles and service accounts"
+  },
+  "auditLog": {
+    "title": "Audit Log",
+    "subtitle": "Immutable record of all cloud security events"
+  },
+  "severity": {
+    "CRITICAL": "Critical",
+    "HIGH": "High",
+    "MEDIUM": "Medium",
+    "LOW": "Low",
+    "INFO": "Info"
+  },
+  "status": {
+    "OPEN": "Open",
+    "IN_PROGRESS": "In Progress",
+    "RESOLVED": "Resolved",
+    "ACCEPTED_RISK": "Accepted Risk",
+    "FALSE_POSITIVE": "False Positive",
+    "ACTIVE": "Active",
+    "INACTIVE": "Inactive",
+    "PENDING": "Pending",
+    "ERROR": "Error"
+  },
+  "common": {
+    "loading": "Loading...",
+    "error": "Something went wrong",
+    "retry": "Retry",
+    "never": "Never",
+    "unknown": "Unknown"
+  }
+}

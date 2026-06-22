@@ -1,0 +1,70 @@
+{
+  "nav": {
+    "findings": "النتائج",
+    "accounts": "الحسابات",
+    "identities": "الهويات",
+    "auditLog": "سجل المراجعة"
+  },
+  "findings": {
+    "title": "نتائج السحابة",
+    "subtitle": "نتائج CSPM عبر بنيتك السحابية التحتية",
+    "empty": "لا توجد نتائج",
+    "emptyDescription": "بيئتك السحابية آمنة، أو لم يتم تشغيل أي عمليات فحص بعد.",
+    "columns": {
+      "title": "النتيجة",
+      "severity": "الخطورة",
+      "status": "الحالة",
+      "resource": "المورد",
+      "provider": "المزود",
+      "region": "المنطقة",
+      "detectedAt": "وقت الاكتشاف"
+    }
+  },
+  "accounts": {
+    "title": "حسابات السحابة",
+    "subtitle": "حسابات موفري السحابة المتصلة",
+    "empty": "لا توجد حسابات متصلة",
+    "emptyDescription": "قم بتوصيل حساب سحابي لبدء الفحص.",
+    "columns": {
+      "displayName": "الحساب",
+      "provider": "المزود",
+      "accountId": "معرف الحساب",
+      "status": "الحالة",
+      "regions": "المناطق",
+      "lastScanned": "آخر فحص"
+    }
+  },
+  "identities": {
+    "title": "هويات السحابة",
+    "subtitle": "مستخدمو IAM والأدوار وحسابات الخدمة"
+  },
+  "auditLog": {
+    "title": "سجل المراجعة",
+    "subtitle": "سجل ثابت لجميع أحداث أمان السحابة"
+  },
+  "severity": {
+    "CRITICAL": "حرج",
+    "HIGH": "عالٍ",
+    "MEDIUM": "متوسط",
+    "LOW": "منخفض",
+    "INFO": "معلومات"
+  },
+  "status": {
+    "OPEN": "مفتوح",
+    "IN_PROGRESS": "قيد التنفيذ",
+    "RESOLVED": "محلول",
+    "ACCEPTED_RISK": "مخاطرة مقبولة",
+    "FALSE_POSITIVE": "إيجابية كاذبة",
+    "ACTIVE": "نشط",
+    "INACTIVE": "غير نشط",
+    "PENDING": "معلق",
+    "ERROR": "خطأ"
+  },
+  "common": {
+    "loading": "جارٍ التحميل...",
+    "error": "حدث خطأ ما",
+    "retry": "إعادة المحاولة",
+    "never": "أبداً",
+    "unknown": "غير معروف"
+  }
+}

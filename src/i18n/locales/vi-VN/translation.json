@@ -1,0 +1,70 @@
+{
+  "nav": {
+    "findings": "Phát hiện",
+    "accounts": "Tài khoản",
+    "identities": "Danh tính",
+    "auditLog": "Nhật ký kiểm tra"
+  },
+  "findings": {
+    "title": "Phát hiện đám mây",
+    "subtitle": "Phát hiện CSPM trên hạ tầng đám mây của bạn",
+    "empty": "Không có phát hiện nào",
+    "emptyDescription": "Môi trường đám mây của bạn an toàn, hoặc chưa có lần quét nào.",
+    "columns": {
+      "title": "Phát hiện",
+      "severity": "Mức độ",
+      "status": "Trạng thái",
+      "resource": "Tài nguyên",
+      "provider": "Nhà cung cấp",
+      "region": "Khu vực",
+      "detectedAt": "Phát hiện lúc"
+    }
+  },
+  "accounts": {
+    "title": "Tài khoản đám mây",
+    "subtitle": "Tài khoản nhà cung cấp đám mây đã kết nối",
+    "empty": "Chưa có tài khoản nào",
+    "emptyDescription": "Kết nối tài khoản đám mây để bắt đầu quét.",
+    "columns": {
+      "displayName": "Tài khoản",
+      "provider": "Nhà cung cấp",
+      "accountId": "ID tài khoản",
+      "status": "Trạng thái",
+      "regions": "Khu vực",
+      "lastScanned": "Quét lần cuối"
+    }
+  },
+  "identities": {
+    "title": "Danh tính đám mây",
+    "subtitle": "Người dùng IAM, vai trò và tài khoản dịch vụ"
+  },
+  "auditLog": {
+    "title": "Nhật ký kiểm tra",
+    "subtitle": "Hồ sơ bất biến của tất cả các sự kiện bảo mật đám mây"
+  },
+  "severity": {
+    "CRITICAL": "Nghiêm trọng",
+    "HIGH": "Cao",
+    "MEDIUM": "Trung bình",
+    "LOW": "Thấp",
+    "INFO": "Thông tin"
+  },
+  "status": {
+    "OPEN": "Mở",
+    "IN_PROGRESS": "Đang xử lý",
+    "RESOLVED": "Đã giải quyết",
+    "ACCEPTED_RISK": "Chấp nhận rủi ro",
+    "FALSE_POSITIVE": "Dương tính giả",
+    "ACTIVE": "Hoạt động",
+    "INACTIVE": "Không hoạt động",
+    "PENDING": "Chờ xử lý",
+    "ERROR": "Lỗi"
+  },
+  "common": {
+    "loading": "Đang tải...",
+    "error": "Đã xảy ra lỗi",
+    "retry": "Thử lại",
+    "never": "Chưa bao giờ",
+    "unknown": "Không xác định"
+  }
+}
