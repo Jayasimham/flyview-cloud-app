@@ -26,11 +26,11 @@ export default function ComingSoon({ title, subtitle }: ComingSoonProps) {
       </h2>
       {subtitle && (
         <p className="fc-mt-2 fc-text-sm fc-text-neutral-500 dark:fc-text-neutral-400 fc-max-w-sm">
-          {subtitle}
+          {Subtitle}
         </p>
       )}
       <p className="fc-mt-3 fc-text-xs fc-text-neutral-400 dark:fc-text-neutral-500">
-        Coming soon
+        Coming Soon
       </p>
     </div>
   )
