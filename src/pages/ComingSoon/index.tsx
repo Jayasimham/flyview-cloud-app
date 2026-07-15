@@ -30,7 +30,7 @@ export default function ComingSoon({ title, subtitle }: ComingSoonProps) {
         </p>
       )}
       <p className="fc-mt-3 fc-text-xs fc-text-neutral-400 dark:fc-text-neutral-500">
-        Coming soon
+        Coming Soon
       </p>
     </div>
   )

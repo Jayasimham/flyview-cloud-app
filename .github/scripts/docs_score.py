@@ -80,6 +80,11 @@ else:
 
 print(f"Docs score: {score}")
 
+import json
+
+with open("docs.json", "w") as f:
+    json.dump({"score": score, "routeFilesChanged": component_files_checked}, f)
+
 output_file = os.environ.get("GITHUB_OUTPUT")
 if output_file:
     with open(output_file, "a") as f:

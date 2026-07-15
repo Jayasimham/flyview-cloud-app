@@ -40,6 +40,9 @@ else:
         score = max(0, 100 - error_penalty - warning_penalty)
         print(f"ESLint: {total_errors} errors, {total_warnings} warnings → score={score}")
 
+with open("quality.json", "w") as f:
+    json.dump({"score": score, "findings": []}, f)
+
 output_file = os.environ.get("GITHUB_OUTPUT")
 if output_file:
     with open(output_file, "a") as f:
