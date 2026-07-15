@@ -97,9 +97,17 @@ if secret_findings:
 
 print(f"Security score: {score}")
 
+with open("security.json", "w") as f:
+    json.dump({
+        "score": score,
+        "has_critical": critical_count > 0,
+        "findings": secret_findings[:20],
+    }, f)
+
 output_file = os.environ.get("GITHUB_OUTPUT")
 if output_file:
     with open(output_file, "a") as f:
         f.write(f"score={score}\n")
+        f.write(f"has_critical={'true' if critical_count > 0 else 'false'}\n")
 else:
     print(f"score={score}")

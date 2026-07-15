@@ -15,6 +15,11 @@ score = 50
 print("No test framework in flyview-cloud-app — returning neutral score 50.")
 print("Add Vitest and update this script once tests are introduced.")
 
+import json
+
+with open("cov.json", "w") as f:
+    json.dump({"score": score, "pct": 0}, f)
+
 output_file = os.environ.get("GITHUB_OUTPUT")
 if output_file:
     with open(output_file, "a") as f:
