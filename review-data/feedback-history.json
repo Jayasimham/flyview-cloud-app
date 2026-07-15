@@ -1,4 +1,15 @@
 {
   "version": "1.0",
-  "items": []
+  "items": [],
+  "reviewed_files": [
+    {
+      "file": "src/pages/ComingSoon/index.tsx",
+      "pr": 1,
+      "reviewed_at": "2026-07-15T12:26:28.944941+00:00",
+      "finding_count": 0,
+      "changed_functions": [
+        "ComingSoon"
+      ]
+    }
+  ]
 }
