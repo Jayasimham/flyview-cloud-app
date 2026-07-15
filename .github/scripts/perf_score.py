@@ -82,6 +82,11 @@ penalty = min(50, len(findings) * 5)
 score = max(0, 100 - penalty)
 print(f"Perf score: {score} ({len(findings)} anti-patterns found)")
 
+import json
+
+with open("perf.json", "w") as f:
+    json.dump({"score": score, "findings": findings}, f)
+
 output_file = os.environ.get("GITHUB_OUTPUT")
 if output_file:
     with open(output_file, "a") as f:
