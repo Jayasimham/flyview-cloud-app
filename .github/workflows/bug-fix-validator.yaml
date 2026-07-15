@@ -1,0 +1,223 @@
+name: Bug Fix Validator
+
+# Validates that a PR actually fixes the bug it claims to close.
+# Triggered when a PR is opened or updated and its body references an issue
+# with Closes/Fixes/Resolves #N syntax.
+# Posts a validation comment on the PR and on the linked issue.
+# Writes bug_fix_score to scores/bug-fix.json for Quality Gate consumption.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main, develop]
+
+permissions:
+  pull-requests: write
+  issues: write
+  contents: read
+
+jobs:
+  validate-bug-fix:
+    name: Validate Bug Fix
+    runs-on: ubuntu-latest
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Extract linked issue number
+        id: extract-issue
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          ISSUE_NUM=$(echo "$PR_BODY" | grep -oiP '(?:closes|fixes|resolves)\s+#\K\d+' | head -1 || echo "")
+          echo "issue_number=$ISSUE_NUM" >> $GITHUB_OUTPUT
+          if [ -z "$ISSUE_NUM" ]; then
+            echo "No linked issue found in PR body — skipping validation."
+          else
+            echo "Linked issue: #$ISSUE_NUM"
+          fi
+
+      - name: Skip if no linked issue
+        if: steps.extract-issue.outputs.issue_number == ''
+        run: |
+          mkdir -p scores
+          echo '{"bug_fix_score": 100, "skipped": true}' > scores/bug-fix.json
+
+      - uses: google-github-actions/auth@v2
+        if: steps.extract-issue.outputs.issue_number != ''
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+        if: steps.extract-issue.outputs.issue_number != ''
+
+      - name: Fetch issue details
+        id: fetch-issue
+        if: steps.extract-issue.outputs.issue_number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUM: ${{ steps.extract-issue.outputs.issue_number }}
+        run: |
+          ISSUE_JSON=$(gh api "repos/${{ github.repository }}/issues/${ISSUE_NUM}" 2>/dev/null || echo '{}')
+          ISSUE_TITLE=$(echo "$ISSUE_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('title',''))")
+          ISSUE_BODY=$(echo "$ISSUE_JSON" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('body','') or '')")
+          echo "issue_title=$ISSUE_TITLE" >> $GITHUB_OUTPUT
+          {
+            echo 'issue_body<<ISSUEEOF'
+            echo "$ISSUE_BODY"
+            echo 'ISSUEEOF'
+          } >> $GITHUB_OUTPUT
+
+      - name: Get PR diff
+        id: get-diff
+        if: steps.extract-issue.outputs.issue_number != ''
+        run: |
+          PR_DIFF=$(git diff origin/${{ github.base_ref }}...HEAD -- '*.ts' '*.tsx' '*.css' '*.json' '*.yaml' '*.yml' '*.sh' | head -c 6000 || echo "")
+          echo "PR diff length: ${#PR_DIFF} chars"
+          {
+            echo 'pr_diff<<DIFFEOF'
+            echo "$PR_DIFF"
+            echo 'DIFFEOF'
+          } >> $GITHUB_OUTPUT
+
+      - name: Build validator payload
+        if: steps.extract-issue.outputs.issue_number != ''
+        env:
+          PR_DIFF: ${{ steps.get-diff.outputs.pr_diff }}
+          ISSUE_TITLE: ${{ steps.fetch-issue.outputs.issue_title }}
+          ISSUE_BODY: ${{ steps.fetch-issue.outputs.issue_body }}
+          ISSUE_NUMBER: ${{ steps.extract-issue.outputs.issue_number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 .github/scripts/bug_fix_validator_build.py
+
+      - name: Call Claude for bug fix validation
+        id: validate
+        if: steps.extract-issue.outputs.issue_number != ''
+        run: |
+          if python3 -c "import json; d=json.load(open('/tmp/bug-fix-payload.json')); exit(0 if d.get('skip') else 1)" 2>/dev/null; then
+            echo 'TEXT={"bug_fix_score": 100, "skipped": true, "addresses_bug": true, "summary": "Skipped — insufficient data"}' >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          GCP_PROJECT="${GCP_PROJECT:-$GOOGLE_CLOUD_PROJECT}"
+
+          RESPONSE=$(curl -sf -X POST \
+            "https://${GCP_LOCATION}-aiplatform.googleapis.com/v1/projects/${GCP_PROJECT}/locations/${GCP_LOCATION}/publishers/anthropic/models/${CLAUDE_MODEL}:rawPredict" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/bug-fix-payload.json) || RESPONSE=""
+
+          TEXT=$(RESPONSE="$RESPONSE" python3 -c "import json,os,sys;r=json.loads(os.environ.get('RESPONSE') or '{}');sys.stdout.write(r.get('content',[{}])[0].get('text',''))")
+          {
+            echo 'TEXT<<CLAUDEEOF'
+            echo "$TEXT"
+            echo 'CLAUDEEOF'
+          } >> $GITHUB_OUTPUT
+
+      - name: Save bug-fix score and post comments
+        if: steps.extract-issue.outputs.issue_number != ''
+        uses: actions/github-script@v7
+        env:
+          VALIDATION_TEXT: ${{ steps.validate.outputs.TEXT }}
+          ISSUE_NUMBER: ${{ steps.extract-issue.outputs.issue_number }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        with:
+          script: |
+            const text = process.env.VALIDATION_TEXT || '';
+            let result = null;
+            try {
+              const m = text.match(/\{[\s\S]*\}/);
+              if (m) result = JSON.parse(m[0]);
+            } catch(e) {}
+
+            if (!result || result.skipped) {
+              console.log('Skipped or parse failed — defaulting to pass');
+              require('fs').mkdirSync('scores', { recursive: true });
+              require('fs').writeFileSync('scores/bug-fix.json', JSON.stringify({ bug_fix_score: 100, skipped: true }));
+              return;
+            }
+
+            require('fs').mkdirSync('scores', { recursive: true });
+            require('fs').writeFileSync('scores/bug-fix.json', JSON.stringify({
+              bug_fix_score: result.bug_fix_score ?? 100,
+              addresses_bug: result.addresses_bug,
+              confidence: result.confidence,
+              gaps: result.gaps || [],
+              conflicts: result.conflicts || [],
+            }));
+
+            const score = result.bug_fix_score ?? 100;
+            const scoreEmoji = score >= 80 ? '✅' : score >= 50 ? '⚠️' : '❌';
+            const gaps = (result.gaps || []).map(g => `- ${g}`).join('\n') || '_None_';
+            const conflicts = (result.conflicts || []).map(c => `- ${c}`).join('\n') || '_None_';
+
+            const prComment = [
+              `## 🔍 Bug Fix Validation — Issue #${process.env.ISSUE_NUMBER}`,
+              '',
+              `| Field | Value |`,
+              `|-------|-------|`,
+              `| Addresses Bug | ${result.addresses_bug ? '✅ Yes' : '❌ No'} |`,
+              `| Fix Score | ${scoreEmoji} ${score}/100 |`,
+              `| Confidence | ${result.confidence} |`,
+              '',
+              `**Assessment:** ${result.summary}`,
+              '',
+              `**Gaps (unaddressed aspects):**`,
+              gaps,
+              '',
+              `**Conflicts:**`,
+              conflicts,
+              '',
+              '---',
+              '*Powered by Claude via GCP Vertex AI*',
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: parseInt(process.env.PR_NUMBER),
+              body: prComment,
+            });
+
+            if (!result.addresses_bug || (result.gaps || []).length > 0 || (result.conflicts || []).length > 0) {
+              const issueComment = [
+                `## 🔗 Linked PR #${process.env.PR_NUMBER} — Fix Validation`,
+                '',
+                `PR #${process.env.PR_NUMBER} claims to fix this issue. AI review result: **${score}/100** — ${result.summary}`,
+                '',
+                gaps !== '_None_' ? `**Gaps found:**\n${gaps}` : '',
+                conflicts !== '_None_' ? `**Conflicts found:**\n${conflicts}` : '',
+                '',
+                '---',
+                '*Automated by the AI Review system*',
+              ].filter(Boolean).join('\n');
+
+              try {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: parseInt(process.env.ISSUE_NUMBER),
+                  body: issueComment,
+                });
+              } catch(e) { console.log('Issue comment failed:', e.message); }
+            }
+
+      - name: Upload bug-fix score
+        if: steps.extract-issue.outputs.issue_number != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: bug-fix-score
+          path: scores/bug-fix.json
+          retention-days: 30

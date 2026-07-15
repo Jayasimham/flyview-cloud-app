@@ -1,0 +1,108 @@
+name: Stale PR Manager
+
+on:
+  schedule:
+    - cron: '25 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  pull-requests: write
+  issues: write
+  contents: read
+
+jobs:
+  manage-stale-prs:
+    runs-on: ubuntu-latest
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Find and manage stale PRs
+        uses: actions/github-script@v7
+        env:
+          GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+        with:
+          script: |
+            const { execSync } = require('child_process');
+            const now = new Date();
+            const STALE_DAYS = 14;
+            const CLOSE_DAYS = 21;
+
+            const prs = await github.rest.pulls.list({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 100,
+            });
+
+            for (const pr of prs.data) {
+              const updatedAt = new Date(pr.updated_at);
+              const daysSinceUpdate = Math.floor((now - updatedAt) / (1000 * 60 * 60 * 24));
+              const hasStaleLabel = pr.labels.some(l => l.name === 'stale');
+
+              if (hasStaleLabel && daysSinceUpdate >= CLOSE_DAYS) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: pr.number,
+                  body: `## ⏰ PR Closed Due to Inactivity\n\nThis PR has been inactive for ${daysSinceUpdate} days and is being automatically closed. Feel free to reopen it if you'd like to continue this work.\n\n---\n*Stale PR Manager powered by Claude via GCP Vertex AI*`,
+                });
+                await github.rest.pulls.update({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  pull_number: pr.number, state: 'closed',
+                });
+                continue;
+              }
+
+              if (daysSinceUpdate >= STALE_DAYS && !hasStaleLabel) {
+                const author = pr.user.login;
+                const branch = pr.head.ref;
+                let nudgeText = '_This PR has been inactive and may need attention._';
+
+                try {
+                  const gcloudToken = execSync('gcloud auth print-access-token', { encoding: 'utf8' }).trim();
+                  const prompt = `You are a stale PR manager for flyview-cloud-app, a React 18/TypeScript micro-frontend using Module Federation, TanStack Query, i18next, Zustand, and Axios. This PR has been inactive for ${daysSinceUpdate} days. PR: "${pr.title}", branch: "${branch}", author: @${author}, last activity: ${pr.updated_at}. Write a friendly but firm comment to nudge the author. Ask if they need help, suggest common blockers (TypeScript errors, ESLint failures, Module Federation config issues, merge conflicts, missing review feedback), mention the PR will be closed in 7 days if no activity. Keep it brief and constructive.`;
+
+                  const payload = JSON.stringify({
+                    anthropic_version: 'vertex-2023-10-16',
+                    max_tokens: 512,
+                    messages: [{ role: 'user', content: prompt }],
+                  });
+
+                  require('fs').writeFileSync('/tmp/stale_payload.json', payload);
+
+                  const response = execSync(
+                    `curl -sf -X POST "https://${process.env.GCP_LOCATION}-aiplatform.googleapis.com/v1/projects/${process.env.GCP_PROJECT}/locations/${process.env.GCP_LOCATION}/publishers/anthropic/models/${process.env.CLAUDE_MODEL}:rawPredict" -H "Authorization: Bearer ${gcloudToken}" -H "Content-Type: application/json" -d @/tmp/stale_payload.json`,
+                    { encoding: 'utf8' }
+                  );
+
+                  const parsed = JSON.parse(response || '{}');
+                  nudgeText = parsed.content?.[0]?.text || nudgeText;
+                } catch (e) {
+                  console.log('Claude call failed:', e.message);
+                }
+
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: pr.number,
+                  body: `## ⏳ Stale PR Notice\n\n${nudgeText}\n\n---\n*Stale PR Manager powered by Claude via GCP Vertex AI*`,
+                });
+
+                try {
+                  await github.rest.issues.addLabels({
+                    owner: context.repo.owner, repo: context.repo.repo,
+                    issue_number: pr.number, labels: ['stale'],
+                  });
+                } catch (e) {
+                  console.log('Could not add stale label:', e.message);
+                }
+              }
+            }

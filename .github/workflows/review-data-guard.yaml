@@ -1,0 +1,72 @@
+name: Review-Data Branch Guard
+
+on:
+  push:
+    branches: [review-data]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  guard:
+    name: Enforce AI-only writes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: review-data
+          fetch-depth: 20
+
+      - name: Check commit authors
+        id: check
+        run: |
+          HUMAN_COMMITS=$(git log --format="%H %ae %an" -20 | grep -v "github-actions\[bot\]" || true)
+          if [ -n "$HUMAN_COMMITS" ]; then
+            echo "human_push=true" >> $GITHUB_OUTPUT
+            echo "offending_commits<<EOF" >> $GITHUB_OUTPUT
+            echo "$HUMAN_COMMITS" >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+            echo "::error::Direct human push detected on review-data branch"
+            echo "$HUMAN_COMMITS"
+          else
+            echo "human_push=false" >> $GITHUB_OUTPUT
+            echo "All recent commits are from github-actions[bot] — OK"
+          fi
+
+      - name: Create alert issue on violation
+        if: steps.check.outputs.human_push == 'true'
+        uses: actions/github-script@v7
+        env:
+          OFFENDING: ${{ steps.check.outputs.offending_commits }}
+          PUSHER: ${{ github.actor }}
+        with:
+          script: |
+            const pusher = process.env.PUSHER;
+            const commits = process.env.OFFENDING;
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `[Security] Direct push to review-data by @${pusher}`,
+              body: [
+                '## ⚠️ Policy Violation: Direct push to `review-data`',
+                '',
+                `@${pusher} pushed directly to the \`review-data\` branch, which should only be written to by the GitHub Actions bot.`,
+                '',
+                '**Offending commits:**',
+                '```',
+                commits,
+                '```',
+                '',
+                '**Policy:** The `review-data` branch stores AI review history (feedback-history.json, confidence-matrix.json, etc.) and must only be updated by automated workflows to maintain data integrity.',
+                '',
+                '**Action required:** Revert the manual commit and re-run the affected workflow if data needs updating.',
+              ].join('\n'),
+              labels: ['security', 'policy-violation'],
+            });
+
+      - name: Fail the job on violation
+        if: steps.check.outputs.human_push == 'true'
+        run: |
+          echo "::error::review-data branch policy violated — see created issue"
+          exit 1

@@ -1,0 +1,35 @@
+name: E2E Tests
+
+# flyview-cloud-app is a Module Federation micro-frontend that requires:
+#   - flyviewHostApp running on port 9000 (separate private repo)
+#   - flyview-ms-cloud-gcp backend running on port 3000 (separate private repo)
+#
+# Full E2E tests cannot run in CI without these dependencies.
+# Add proper E2E tests here once a compose/mock environment is available.
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-stub:
+    name: E2E Tests (Stub)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Skip — external dependencies unavailable
+        run: |
+          echo "## E2E Tests — Skipped" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "flyview-cloud-app requires flyviewHostApp (port 9000) and" >> $GITHUB_STEP_SUMMARY
+          echo "flyview-ms-cloud-gcp (port 3000) to run E2E tests." >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "To enable full E2E coverage, add a docker-compose.yml that" >> $GITHUB_STEP_SUMMARY
+          echo "brings up all three services and run Playwright/Cypress against them." >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Result: NEUTRAL (not a failure)" >> $GITHUB_STEP_SUMMARY
+          exit 0

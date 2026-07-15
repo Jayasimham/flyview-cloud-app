@@ -1,0 +1,112 @@
+name: Malicious Code Scan
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: '40 4 * * *'
+
+permissions:
+  pull-requests: write
+  contents: read
+  issues: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Get code diff into temp file
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.base_ref }}"
+            git diff "origin/${BASE}...HEAD" -- '*.ts' '*.tsx' '*.json' '*.yaml' '*.yml' '*.sh' 2>/dev/null \
+              | head -c 10000 > /tmp/diff.txt || echo "No diff available." > /tmp/diff.txt
+          else
+            git log --since='3 days ago' --patch -- '*.ts' '*.tsx' 2>/dev/null \
+              | head -c 10000 > /tmp/diff.txt || echo "No recent commits." > /tmp/diff.txt
+          fi
+          echo "Diff size: $(wc -c < /tmp/diff.txt) bytes"
+
+      - name: Call Claude for security scan
+        id: claude
+        run: |
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          GCP_PROJECT="${GCP_PROJECT:-$GOOGLE_CLOUD_PROJECT}"
+
+          python3 .github/scripts/malicious_scan_build.py
+
+          HTTP_STATUS=$(curl -s -w "%{http_code}" -o /tmp/vertex_response.json -X POST \
+            "https://${GCP_LOCATION}-aiplatform.googleapis.com/v1/projects/${GCP_PROJECT}/locations/${GCP_LOCATION}/publishers/anthropic/models/${CLAUDE_MODEL}:rawPredict" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/payload.json 2>/dev/null || echo "000")
+          echo "Vertex AI HTTP Status: $HTTP_STATUS"
+
+          HTTP_STATUS="$HTTP_STATUS" python3 -c "import json,os; r=json.loads(open('/tmp/vertex_response.json').read() if os.path.exists('/tmp/vertex_response.json') else '{}'); text=r.get('content',[{}])[0].get('text') or f'⚠️ Claude review unavailable (HTTP {os.environ[\"HTTP_STATUS\"]})'; open('/tmp/scan.txt','w').write(text); print('Preview:',text[:200])"
+
+      - name: Post or update PR comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const scan = fs.readFileSync('/tmp/scan.txt', 'utf8');
+            const body = `## 🔒 Malicious Code Scan\n\n${scan}\n\n---\n*Powered by Claude via GCP Vertex AI*`;
+            const marker = 'Malicious Code Scan';
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.find(c => c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                comment_id: existing.id, body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number, body,
+              });
+            }
+
+      - name: Create security alert issue if critical findings
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const text = fs.readFileSync('/tmp/scan.txt', 'utf8');
+            const isMalicious = text.includes('MALICIOUS') ||
+              (text.toLowerCase().includes('critical') && text.toLowerCase().includes('severity'));
+
+            if (isMalicious) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `🚨 Security Alert: Malicious code detected in PR #${context.issue.number}`,
+                body: `## Security Alert\n\nCritical findings in PR #${context.issue.number}.\n\n${text}\n\n---\n*Automated by Malicious Code Scan*`,
+                labels: ['security'],
+              });
+            }

@@ -1,0 +1,132 @@
+name: Grumpy Reviewer
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  pull-requests: write
+  contents: read
+  issues: write
+
+jobs:
+  grumpy-review:
+    runs-on: ubuntu-latest
+    if: github.event.issue.pull_request != null && startsWith(github.event.comment.body, '/grumpy')
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - name: React to comment with eyes
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: 'eyes',
+            });
+
+      - name: Get PR details
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+            });
+            core.setOutput('head_sha', pr.data.head.sha);
+            core.setOutput('base_ref', pr.data.base.ref);
+            core.setOutput('head_ref', pr.data.head.ref);
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ steps.pr.outputs.head_sha }}
+
+      - name: Get PR diff
+        id: diff
+        run: |
+          BASE="${{ steps.pr.outputs.base_ref }}"
+          git fetch origin ${BASE} || true
+          DIFF=$(git diff origin/${BASE}...HEAD -- '*.ts' '*.tsx' 2>/dev/null | head -c 8000 || echo "No diff available")
+
+          {
+            echo 'DIFF<<DIFFEOF'
+            echo "$DIFF"
+            echo 'DIFFEOF'
+          } >> $GITHUB_OUTPUT
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Call Claude for grumpy review
+        id: claude
+        env:
+          PR_DIFF: ${{ steps.diff.outputs.DIFF }}
+        run: |
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          GCP_PROJECT="${GCP_PROJECT:-$GOOGLE_CLOUD_PROJECT}"
+
+          PROMPT="You are a grumpy senior TypeScript/React developer with 20+ years of experience (including the Flash/jQuery dark ages). Perform a THOROUGH, CRITICAL code review of this diff for a React 18/TypeScript micro-frontend (flyview-cloud-app) using Module Federation, TanStack Query, i18next, Zustand, and Axios. Be blunt but fair — critique the code, not the person. Check for:
+          - Logic errors and edge cases
+          - Security issues (XSS via dangerouslySetInnerHTML, hardcoded secrets, credentials in URLs, insecure fetch calls)
+          - Performance problems (missing React.memo/useMemo/useCallback, missing key props in lists, useEffect dependency array issues, unnecessary re-renders)
+          - TypeScript anti-patterns (excessive 'any', missing null checks, type assertions masking real issues)
+          - React anti-patterns (business logic in components, missing error boundaries, mutating Zustand state directly, effects without cleanup)
+          - Module Federation violations (importing from wrong remote, missing error boundaries around lazy-loaded federates)
+          - i18n issues (hardcoded user-facing strings instead of t() calls, missing namespace imports)
+          - Accessibility (missing aria labels, non-semantic HTML, missing keyboard navigation)
+
+          Format your response as a markdown review with clearly labeled sections:
+          ## Critical Issues
+          ## High Issues
+          ## Medium Issues
+          ## Good Parts (optional)
+
+          Be specific with file:line references when possible. Do not sugarcoat.
+
+          Diff to review:
+          ${PR_DIFF}"
+
+          PROMPT="$PROMPT" python3 -c "import json,os; open('/tmp/payload.json','w').write(json.dumps({'anthropic_version':'vertex-2023-10-16','max_tokens':2048,'messages':[{'role':'user','content':os.environ['PROMPT']}]}))"
+
+          HTTP_STATUS=$(curl -s -w "%{http_code}" -o /tmp/grumpy_response.json -X POST \
+            "https://${GCP_LOCATION}-aiplatform.googleapis.com/v1/projects/${GCP_PROJECT}/locations/${GCP_LOCATION}/publishers/anthropic/models/${CLAUDE_MODEL}:rawPredict" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/payload.json 2>/dev/null || echo "000")
+          echo "Vertex AI HTTP Status: $HTTP_STATUS"
+          if [ "$HTTP_STATUS" != "200" ]; then
+            python3 -c "import json; d=json.load(open('/tmp/grumpy_response.json')); e=d.get('error',{}); print('GCP error:', e.get('status','?'), '-', e.get('message','')[:400])" 2>/dev/null || cat /tmp/grumpy_response.json | head -c 400
+          fi
+          RESPONSE=$(cat /tmp/grumpy_response.json 2>/dev/null || echo "{}")
+
+          TEXT=$(RESPONSE="$RESPONSE" python3 -c "import json,os,sys;r=json.loads((os.environ.get('RESPONSE') or '{}'));sys.stdout.write(r.get('content',[{}])[0].get('text','_Claude unavailable_'))")
+
+          {
+            echo 'TEXT<<CLAUDEEOF'
+            echo "$TEXT"
+            echo 'CLAUDEEOF'
+          } >> $GITHUB_OUTPUT
+
+      - name: Post grumpy review comment
+        env:
+          CLAUDE_TEXT: ${{ steps.claude.outputs.TEXT }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = `## 😤 Grumpy Code Review\n\n${process.env.CLAUDE_TEXT}\n\n---\n*Grumpy Reviewer powered by Claude via GCP Vertex AI*`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });

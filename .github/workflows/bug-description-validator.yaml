@@ -1,0 +1,134 @@
+name: Bug Description Validator
+
+# Validates bug report quality when the 'bug' label is applied to an issue.
+# Posts a quality assessment comment and requests more info if gaps are found.
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  validate-bug:
+    name: Validate Bug Description
+    runs-on: ubuntu-latest
+    if: github.event.label.name == 'bug'
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build validator payload
+        env:
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: python3 .github/scripts/bug_description_validator_build.py
+
+      - name: Call Claude for validation
+        id: validate
+        run: |
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          GCP_PROJECT="${GCP_PROJECT:-$GOOGLE_CLOUD_PROJECT}"
+
+          RESPONSE=$(curl -sf -X POST \
+            "https://${GCP_LOCATION}-aiplatform.googleapis.com/v1/projects/${GCP_PROJECT}/locations/${GCP_LOCATION}/publishers/anthropic/models/${CLAUDE_MODEL}:rawPredict" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/bug-validator-payload.json) || RESPONSE=""
+
+          TEXT=$(RESPONSE="$RESPONSE" python3 -c "import json,os,sys;r=json.loads(os.environ.get('RESPONSE') or '{}');sys.stdout.write(r.get('content',[{}])[0].get('text',''))")
+          {
+            echo 'TEXT<<CLAUDEEOF'
+            echo "$TEXT"
+            echo 'CLAUDEEOF'
+          } >> $GITHUB_OUTPUT
+
+      - name: Post validation comment
+        uses: actions/github-script@v7
+        env:
+          VALIDATION_TEXT: ${{ steps.validate.outputs.TEXT }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        with:
+          script: |
+            const text = process.env.VALIDATION_TEXT || '';
+            let result = null;
+            try {
+              const m = text.match(/\{[\s\S]*\}/);
+              if (m) result = JSON.parse(m[0]);
+            } catch(e) {}
+
+            if (!result) {
+              console.log('Could not parse validation response');
+              return;
+            }
+
+            const verdictEmoji = { PASS: '✅', NEEDS_WORK: '⚠️', REJECT: '❌' };
+            const emoji = verdictEmoji[result.verdict] || '❓';
+            const score = result.quality_score ?? 'N/A';
+            const missing = (result.missing || []).map(m => `- ${m}`).join('\n') || '_None_';
+
+            const body = [
+              `## 🐛 Bug Report Quality Check`,
+              '',
+              `| Field | Value |`,
+              `|-------|-------|`,
+              `| Verdict | ${emoji} **${result.verdict}** |`,
+              `| Quality Score | ${score}/100 |`,
+              `| Critical Gaps | ${result.has_critical_gaps ? '⚠️ Yes' : '✅ No'} |`,
+              '',
+              `**Missing elements:**`,
+              missing,
+              '',
+              result.suggestion ? `**Suggestion:** ${result.suggestion}` : '',
+              '',
+              '---',
+              '*Powered by Claude via GCP Vertex AI — [fix the report to improve triage accuracy]*',
+            ].filter(l => l !== undefined).join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: parseInt(process.env.ISSUE_NUMBER),
+              body,
+            });
+
+            if (result.verdict === 'NEEDS_WORK' || result.verdict === 'REJECT') {
+              try {
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: parseInt(process.env.ISSUE_NUMBER),
+                  labels: ['needs-more-info'],
+                });
+              } catch(e) { console.log('Label add failed:', e.message); }
+            }
+
+            if (result.verdict === 'REJECT') {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: parseInt(process.env.ISSUE_NUMBER),
+                state: 'closed',
+                state_reason: 'not_planned',
+              });
+              console.log('Issue closed due to REJECT verdict');
+            }

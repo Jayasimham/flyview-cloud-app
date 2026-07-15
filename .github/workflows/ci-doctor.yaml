@@ -1,0 +1,150 @@
+name: CI Doctor
+
+on:
+  workflow_run:
+    workflows: ["Code Quality", "E2E Tests", "PR Quality Gate v2"]
+    types: [completed]
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  actions: read
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    if: github.event.workflow_run.conclusion == 'failure'
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - name: Get workflow run details
+        id: run_info
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const sha = run.head_sha;
+            core.setOutput('workflow_name', run.name);
+            core.setOutput('branch', run.head_branch);
+            core.setOutput('sha', sha);
+            core.setOutput('sha_short', sha.substring(0, 7));
+            core.setOutput('run_id', run.id.toString());
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Download and parse workflow logs
+        id: logs
+        run: |
+          RUN_ID="${{ steps.run_info.outputs.run_id }}"
+
+          curl -sf -L \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${RUN_ID}/logs" \
+            -o /tmp/logs.zip 2>/dev/null || true
+
+          LOG_TEXT=""
+          if [ -f /tmp/logs.zip ]; then
+            mkdir -p /tmp/logs_extracted
+            unzip -q /tmp/logs.zip -d /tmp/logs_extracted 2>/dev/null || true
+            LOG_TEXT=$(find /tmp/logs_extracted -name "*.txt" -exec cat {} \; 2>/dev/null | \
+              grep -i -E "(Error|FAILED|FAIL|TypeError|SyntaxError|ReferenceError|Cannot find module|Module not found|TS[0-9]+|eslint|ENOENT|npm ERR|Build failed|vite build|rollup|AssertionError|Uncaught)" | \
+              head -c 5000 || echo "")
+          fi
+
+          if [ -z "$LOG_TEXT" ]; then
+            LOG_TEXT="Could not extract meaningful log content from the workflow run."
+          fi
+
+          {
+            echo 'LOG_TEXT<<LOGEOF'
+            echo "$LOG_TEXT"
+            echo 'LOGEOF'
+          } >> $GITHUB_OUTPUT
+
+      - name: Call Claude for CI diagnosis
+        id: claude
+        env:
+          WORKFLOW_NAME: ${{ steps.run_info.outputs.workflow_name }}
+          BRANCH: ${{ steps.run_info.outputs.branch }}
+          SHA_SHORT: ${{ steps.run_info.outputs.sha_short }}
+          LOG_TEXT: ${{ steps.logs.outputs.LOG_TEXT }}
+        run: |
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          GCP_PROJECT="${GCP_PROJECT:-$GOOGLE_CLOUD_PROJECT}"
+
+          PROMPT="You are a CI failure investigator for a React 18/TypeScript micro-frontend application (flyview-cloud-app) using Vite, Module Federation, ESLint, TanStack Query, Zustand, and Axios. A CI workflow just failed. Analyze these logs and identify:
+          1. Root cause of failure (be specific — which file, which TypeScript error, which ESLint rule, which npm package issue)
+          2. Whether this is a flaky test, missing dependency, TypeScript error, ESLint violation, npm registry issue, or Module Federation config problem
+          3. Exact steps to fix it (npm install, tsconfig change, ESLint rule override, env var, etc.)
+          4. Whether this is likely a recurring pattern
+
+          Workflow: ${WORKFLOW_NAME}
+          Branch: ${BRANCH}
+          Commit: ${SHA_SHORT}
+
+          Log excerpt (filtered for errors):
+          ${LOG_TEXT}
+
+          Return a structured markdown report with clear sections."
+
+          PROMPT="$PROMPT" python3 -c "import json,os; open('/tmp/payload.json','w').write(json.dumps({'anthropic_version':'vertex-2023-10-16','max_tokens':2048,'messages':[{'role':'user','content':os.environ['PROMPT']}]}))"
+
+          HTTP_STATUS=$(curl -s -w "%{http_code}" -o /tmp/doctor_response.json -X POST \
+            "https://${GCP_LOCATION}-aiplatform.googleapis.com/v1/projects/${GCP_PROJECT}/locations/${GCP_LOCATION}/publishers/anthropic/models/${CLAUDE_MODEL}:rawPredict" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/payload.json 2>/dev/null || echo "000")
+          echo "Vertex AI HTTP Status: $HTTP_STATUS"
+          if [ "$HTTP_STATUS" != "200" ]; then
+            python3 -c "import json; d=json.load(open('/tmp/doctor_response.json')); e=d.get('error',{}); print('GCP error:', e.get('status','?'), '-', e.get('message','')[:400])" 2>/dev/null || cat /tmp/doctor_response.json | head -c 400
+          fi
+          RESPONSE=$(cat /tmp/doctor_response.json 2>/dev/null || echo "{}")
+
+          TEXT=$(RESPONSE="$RESPONSE" python3 -c "import json,os,sys;r=json.loads((os.environ.get('RESPONSE') or '{}'));sys.stdout.write(r.get('content',[{}])[0].get('text','_Claude unavailable_'))")
+
+          {
+            echo 'TEXT<<CLAUDEEOF'
+            echo "$TEXT"
+            echo 'CLAUDEEOF'
+          } >> $GITHUB_OUTPUT
+
+      - name: Create CI failure issue
+        env:
+          CLAUDE_TEXT: ${{ steps.claude.outputs.TEXT }}
+          WORKFLOW_NAME: ${{ steps.run_info.outputs.workflow_name }}
+          BRANCH: ${{ steps.run_info.outputs.branch }}
+          SHA_SHORT: ${{ steps.run_info.outputs.sha_short }}
+          SHA: ${{ steps.run_info.outputs.sha }}
+          RUN_ID: ${{ steps.run_info.outputs.run_id }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = `🏥 CI Failure: ${process.env.WORKFLOW_NAME} on ${process.env.BRANCH} (${process.env.SHA_SHORT})`;
+            const runUrl = `https://github.com/${{ github.repository }}/actions/runs/${process.env.RUN_ID}`;
+            const body = `## CI Failure Report\n\n**Workflow:** ${process.env.WORKFLOW_NAME}\n**Branch:** ${process.env.BRANCH}\n**Commit:** [\`${process.env.SHA_SHORT}\`](https://github.com/${{ github.repository }}/commit/${process.env.SHA})\n**Run:** [View Logs](${runUrl})\n\n---\n\n${process.env.CLAUDE_TEXT}\n\n---\n*CI Doctor powered by Claude via GCP Vertex AI*`;
+
+            try {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['ci-failure'],
+              });
+            } catch (e) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+              });
+            }

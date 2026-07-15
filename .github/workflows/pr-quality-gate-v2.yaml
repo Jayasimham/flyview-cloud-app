@@ -1,0 +1,539 @@
+name: PR Quality Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main, develop]
+
+concurrency:
+  group: quality-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  pull-requests: write
+  checks: write
+  contents: write
+  issues: read
+
+jobs:
+  # ──────────────────────────────────────────
+  # 1. ESLint on changed TypeScript files
+  # ──────────────────────────────────────────
+  lint:
+    name: Lint (ESLint)
+    runs-on: ubuntu-latest
+    outputs:
+      score: ${{ steps.score.outputs.score }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Configure npm for private packages
+        run: echo "//npm.pkg.github.com/:_authToken=${{ secrets.NPM_TOKEN }}" > ~/.npmrc
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint and capture results
+        run: |
+          npx eslint src/ --format json --output-file eslint-results.json 2>/dev/null || true
+          echo "ESLint done"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Compute lint score
+        id: score
+        run: |
+          python3 .github/scripts/lint_score.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quality-score
+          path: quality.json
+          retention-days: 1
+
+  # ──────────────────────────────────────────
+  # 2. Coverage (neutral score — no tests yet)
+  # ──────────────────────────────────────────
+  test-coverage:
+    name: Tests & Coverage
+    runs-on: ubuntu-latest
+    outputs:
+      score: ${{ steps.score.outputs.score }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Compute coverage score (neutral — no test framework yet)
+        id: score
+        run: |
+          python3 .github/scripts/coverage_score.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-score
+          path: cov.json
+          retention-days: 1
+
+  # ──────────────────────────────────────────
+  # 3. Security scan (npm audit + secret scan)
+  # ──────────────────────────────────────────
+  security-scan:
+    name: Security Scan (npm audit)
+    runs-on: ubuntu-latest
+    outputs:
+      score: ${{ steps.score.outputs.score }}
+      has_critical: ${{ steps.score.outputs.has_critical }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Configure npm for private packages
+        run: echo "//npm.pkg.github.com/:_authToken=${{ secrets.NPM_TOKEN }}" > ~/.npmrc
+
+      - name: Run npm audit
+        run: |
+          npm audit --json > npm-audit.json 2>/dev/null || true
+          echo "npm audit done"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Compute security score
+        id: score
+        run: |
+          python3 .github/scripts/security_score.py
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: security-score
+          path: security.json
+          retention-days: 1
+
+  # ──────────────────────────────────────────
+  # 4. Docs check (JSDoc on changed TS/TSX)
+  # ──────────────────────────────────────────
+  docs-check:
+    name: Documentation Check
+    runs-on: ubuntu-latest
+    outputs:
+      score: ${{ steps.score.outputs.score }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Get changed TypeScript files
+        id: changed
+        run: |
+          CHANGED=$(git diff --name-only origin/${{ github.base_ref }}...HEAD -- '*.ts' '*.tsx' | tr '\n' ' ')
+          echo "files=$CHANGED" >> $GITHUB_OUTPUT
+
+      - name: Check JSDoc on changed component files
+        id: score
+        run: |
+          python3 .github/scripts/docs_score.py
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          CHANGED_FILES: ${{ steps.changed.outputs.files }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs-score
+          path: docs.json
+          retention-days: 1
+
+  # ──────────────────────────────────────────
+  # 5. Performance hints (React anti-patterns)
+  # ──────────────────────────────────────────
+  perf-check:
+    name: Performance Check
+    runs-on: ubuntu-latest
+    outputs:
+      score: ${{ steps.score.outputs.score }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Get changed TypeScript files
+        id: changed
+        run: |
+          CHANGED=$(git diff --name-only origin/${{ github.base_ref }}...HEAD -- '*.ts' '*.tsx' | tr '\n' ' ')
+          echo "files=$CHANGED" >> $GITHUB_OUTPUT
+
+      - name: Check for React performance anti-patterns
+        id: score
+        run: |
+          python3 .github/scripts/perf_score.py
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          CHANGED_FILES: ${{ steps.changed.outputs.files }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: perf-score
+          path: perf.json
+          retention-days: 1
+
+  # ──────────────────────────────────────────
+  # 6. Claude AI Review via GCP Vertex AI
+  # ──────────────────────────────────────────
+  claude-review:
+    name: Claude AI Review (GCP Vertex)
+    runs-on: ubuntu-latest
+    outputs:
+      score: ${{ steps.review.outputs.score }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Configure git identity
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+
+      - name: Checkout review-data for context injection
+        run: |
+          if git fetch origin review-data --depth=1 2>/dev/null; then
+            git worktree add /tmp/review-data-worktree origin/review-data
+            echo "REVIEW_DATA_DIR=/tmp/review-data-worktree/review-data" >> $GITHUB_ENV
+          else
+            echo "review-data not available yet — skipping context injection"
+          fi
+        continue-on-error: true
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Get PR diff and call Claude via Vertex AI
+        id: review
+        env:
+          GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          DIFF=$(git diff origin/$BASE_REF...HEAD -- '*.ts' '*.tsx' 2>/dev/null | head -c 8000 || echo "No TypeScript diff")
+          STAT=$(git diff origin/$BASE_REF...HEAD --stat | tail -5)
+
+          DIFF="$DIFF" STAT="$STAT" DATA_DIR="$REVIEW_DATA_DIR" python3 .github/scripts/claude_review_build.py
+
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          GCP_PROJECT="${GCP_PROJECT:-$GOOGLE_CLOUD_PROJECT}"
+          HTTP_STATUS=$(curl -s -w "%{http_code}" -o /tmp/vertex_response.json -X POST \
+            "https://${GCP_LOCATION}-aiplatform.googleapis.com/v1/projects/${GCP_PROJECT}/locations/${GCP_LOCATION}/publishers/anthropic/models/${CLAUDE_MODEL}:rawPredict" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @vertex-payload.json 2>/dev/null || echo "000")
+          echo "Vertex AI HTTP Status: $HTTP_STATUS"
+
+          HTTP_STATUS="$HTTP_STATUS" python3 .github/scripts/claude_review_parse.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-score
+          path: claude.json
+          retention-days: 1
+
+  # ──────────────────────────────────────────
+  # 7. Requirements coverage check (Claude)
+  # ──────────────────────────────────────────
+  requirements-check:
+    name: Requirements Coverage Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Run requirements coverage check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          DIFF=$(git diff origin/$BASE_REF...HEAD -- '*.ts' '*.tsx' 2>/dev/null | head -c 5000 || echo "No TypeScript diff")
+          DIFF="$DIFF" python3 .github/scripts/requirements_check.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: req-score
+          path: req.json
+          retention-days: 1
+
+  # ──────────────────────────────────────────
+  # 8. Post inline review comments + track findings
+  # ──────────────────────────────────────────
+  inline-review:
+    name: Post Inline Review Comments
+    runs-on: ubuntu-latest
+    needs: claude-review
+    concurrency:
+      group: review-data-write
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Configure git identity
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+
+      - name: Checkout or initialise review-data branch
+        continue-on-error: true
+        run: |
+          if git fetch origin review-data --depth=1 2>/dev/null; then
+            git worktree add /tmp/review-data-worktree origin/review-data
+          else
+            echo "Creating review-data branch"
+            git worktree add --orphan -b review-data /tmp/review-data-worktree
+            python3 .github/scripts/init_review_data.py /tmp/review-data-worktree/review-data
+          fi
+
+      - name: Download Claude findings artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: claude-score
+          path: scores/
+
+      - name: Post inline review comments
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          DATA_DIR: /tmp/review-data-worktree/review-data
+          PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
+        run: |
+          python3 .github/scripts/post_inline_review.py
+
+      - name: Commit findings to review-data
+        run: |
+          cd /tmp/review-data-worktree
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Track findings for PR #${{ github.event.pull_request.number }}"
+            git push origin HEAD:review-data || \
+              (git pull --rebase origin review-data && git push origin HEAD:review-data)
+          fi
+
+  # ──────────────────────────────────────────
+  # 9. Aggregate all scores + post PR comment
+  # ──────────────────────────────────────────
+  aggregate:
+    name: Aggregate Scores
+    runs-on: ubuntu-latest
+    needs: [lint, test-coverage, security-scan, docs-check, perf-check, claude-review, requirements-check]
+    outputs:
+      final_score: ${{ steps.aggregate.outputs.final_score }}
+      gate_status: ${{ steps.aggregate.outputs.gate_status }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/download-artifact@v4
+        with: { name: quality-score,  path: scores/ }
+      - uses: actions/download-artifact@v4
+        with: { name: coverage-score, path: scores/ }
+      - uses: actions/download-artifact@v4
+        with: { name: security-score, path: scores/ }
+      - uses: actions/download-artifact@v4
+        with: { name: docs-score,     path: scores/ }
+      - uses: actions/download-artifact@v4
+        with: { name: perf-score,     path: scores/ }
+      - uses: actions/download-artifact@v4
+        with: { name: claude-score,   path: scores/ }
+      - uses: actions/download-artifact@v4
+        with: { name: req-score,      path: scores/ }
+
+      - name: Download bug-fix-score artifact (if present)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_ID=$(gh api \
+            "repos/${{ github.repository }}/actions/workflows/bug-fix-validator.yaml/runs?event=pull_request&head_sha=${{ github.event.pull_request.head.sha }}&per_page=1&direction=desc" \
+            --jq '.workflow_runs[0].id // empty' 2>/dev/null || echo "")
+          if [ -n "$RUN_ID" ]; then
+            gh api "repos/${{ github.repository }}/actions/runs/$RUN_ID/artifacts" \
+              --jq '.artifacts[] | select(.name=="bug-fix-score") | .id' | \
+              xargs -I{} gh api "repos/${{ github.repository }}/actions/artifacts/{}/zip" \
+              -H "Accept: application/vnd.github+json" > /tmp/bug-fix-score.zip 2>/dev/null && \
+              unzip -o /tmp/bug-fix-score.zip -d scores/ || echo "No bug-fix-score artifact found"
+          else
+            echo "No bug-fix-validator run found for this SHA"
+          fi
+        continue-on-error: true
+
+      - name: Aggregate scores and generate scorecard
+        id: aggregate
+        run: |
+          python3 .github/scripts/aggregate_scores.py
+
+      - name: Post scorecard as PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const scorecard = fs.readFileSync('scorecard.md', 'utf8');
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(c => c.user.type === 'Bot' && c.body.includes('AI Quality Gate Report'));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                comment_id: existing.id, body: scorecard,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number, body: scorecard,
+              });
+            }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quality-report
+          path: scores/quality-report.json
+          retention-days: 30
+
+  # ──────────────────────────────────────────
+  # 10. Quality gate — required status check
+  # ──────────────────────────────────────────
+  quality-gate:
+    name: Quality Gate
+    runs-on: ubuntu-latest
+    needs: aggregate
+    steps:
+      - name: Evaluate gate
+        env:
+          FINAL_SCORE: ${{ needs.aggregate.outputs.final_score }}
+          GATE_STATUS: ${{ needs.aggregate.outputs.gate_status }}
+        run: |
+          echo "Final score: $FINAL_SCORE"
+          echo "Gate status: $GATE_STATUS"
+
+          if [ "$GATE_STATUS" = "BLOCK" ] || [ "$GATE_STATUS" = "INSTANT_BLOCK" ]; then
+            echo "::error::Quality Gate FAILED — score $FINAL_SCORE/100 (minimum: 60). Address agent findings and push again."
+            exit 1
+          elif [ "$GATE_STATUS" = "WARN" ]; then
+            echo "::warning::Quality Gate WARN — score $FINAL_SCORE/100. Consider addressing findings before merge."
+            exit 0
+          else
+            echo "Quality Gate PASSED — score $FINAL_SCORE/100"
+            exit 0
+          fi
+
+      - name: Apply quality label
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          GATE_STATUS: ${{ needs.aggregate.outputs.gate_status }}
+          FINAL_SCORE: ${{ needs.aggregate.outputs.final_score }}
+        with:
+          script: |
+            const status = process.env.GATE_STATUS;
+            const score  = parseInt(process.env.FINAL_SCORE);
+            const pr     = context.issue.number;
+
+            const labelMap = {
+              PASS:          'quality:approved',
+              WARN:          'quality:needs-work',
+              BLOCK:         'quality:blocked',
+              INSTANT_BLOCK: 'security:critical-block',
+            };
+            const colors = {
+              'quality:approved':       '0e8a16',
+              'quality:needs-work':     'e4e669',
+              'quality:blocked':        'd93f0b',
+              'security:critical-block':'b60205',
+            };
+
+            const { data: labels } = await github.rest.issues.listLabelsOnIssue({
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: pr,
+            });
+            for (const label of labels) {
+              if (label.name.startsWith('quality:') || label.name.startsWith('security:critical')) {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: pr, name: label.name,
+                }).catch(() => {});
+              }
+            }
+
+            const newLabel = labelMap[status] || 'quality:needs-work';
+            await github.rest.issues.createLabel({
+              owner: context.repo.owner, repo: context.repo.repo,
+              name: newLabel, color: colors[newLabel] || 'cccccc',
+              description: `Quality Gate: ${status} (score: ${score}/100)`,
+            }).catch(() => {});
+
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: pr, labels: [newLabel],
+            });

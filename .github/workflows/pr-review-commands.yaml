@@ -1,0 +1,293 @@
+name: PR Review Commands
+
+on:
+  pull_request:
+    types: [synchronize]
+    branches: [main, develop]
+  pull_request_review_comment:
+    types: [created]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: review-data-write
+  cancel-in-progress: false
+
+jobs:
+  process-command:
+    name: Process Review Command
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'pull_request_review_comment' &&
+       (startsWith(github.event.comment.body, '/accept') ||
+        startsWith(github.event.comment.body, '/reject') ||
+        startsWith(github.event.comment.body, '/bypass'))) ||
+      (github.event_name == 'issue_comment' &&
+       contains(github.event.issue.html_url, '/pull/') &&
+       (startsWith(github.event.comment.body, '/accept ') ||
+        startsWith(github.event.comment.body, '/reject ') ||
+        startsWith(github.event.comment.body, '/bypass ')))
+    steps:
+      - name: Checkout main repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Configure git identity
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+
+      - name: Extract command name
+        run: |
+          COMMAND=$(echo "${{ github.event.comment.body }}" | grep -oE '^/(accept|reject|bypass)' | head -1 || echo "unknown")
+          echo "COMMAND=$COMMAND" >> $GITHUB_ENV
+
+      - name: Checkout review-data branch
+        run: |
+          if git fetch origin review-data --depth=1 2>/dev/null; then
+            git worktree add /tmp/review-data-worktree origin/review-data
+          else
+            echo "review-data branch not found — nothing to update"
+            gh api -X POST "repos/${{ github.repository }}/issues/${{ github.event.issue.number || github.event.pull_request.number }}/comments" \
+              -f body="⚠️ Could not process \`${{ env.COMMAND }}\` — the \`review-data\` branch has not been initialised yet. Run a PR through the AI review quality gate first."
+            exit 0
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Process feedback command
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          IN_REPLY_TO_ID: ${{ github.event.comment.in_reply_to_id }}
+          PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          DATA_DIR: /tmp/review-data-worktree/review-data
+        run: |
+          python3 .github/scripts/process_feedback_command.py
+
+      - name: Commit and push feedback-history update
+        run: |
+          cd /tmp/review-data-worktree
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Record feedback for PR #${{ github.event.issue.number || github.event.pull_request.number }}"
+            git push origin HEAD:review-data || \
+              (git pull --rebase origin review-data && git push origin HEAD:review-data)
+          fi
+
+  apply-fix:
+    name: Apply AI Fix
+    runs-on: ubuntu-latest
+    needs: [process-command]
+    if: >-
+      (github.event_name == 'pull_request_review_comment' &&
+       startsWith(github.event.comment.body, '/accept')) ||
+      (github.event_name == 'issue_comment' &&
+       contains(github.event.issue.html_url, '/pull/') &&
+       startsWith(github.event.comment.body, '/accept '))
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - name: Resolve PR info and target comment ID
+        id: pr-info
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          IN_REPLY_TO_ID: ${{ github.event.comment.in_reply_to_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR_NUM="${{ github.event.issue.number || github.event.pull_request.number }}"
+          PR_JSON=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUM}" 2>/dev/null || echo '{}')
+          HEAD_REF=$(echo "$PR_JSON" | python3 -c "import json,sys;d=json.load(sys.stdin);print(d.get('head',{}).get('ref',''))")
+          HEAD_REPO=$(echo "$PR_JSON" | python3 -c "import json,sys;d=json.load(sys.stdin);print(d.get('head',{}).get('repo',{}).get('full_name',''))")
+          IS_FORK=$( [ "$HEAD_REPO" != "${{ github.repository }}" ] && echo "true" || echo "false" )
+          echo "head_ref=$HEAD_REF" >> $GITHUB_OUTPUT
+          echo "is_fork=$IS_FORK" >> $GITHUB_OUTPUT
+          echo "pr_num=$PR_NUM" >> $GITHUB_OUTPUT
+
+          if [ -n "$IN_REPLY_TO_ID" ]; then
+            TARGET_ID="$IN_REPLY_TO_ID"
+          else
+            TARGET_ID=$(echo "$COMMENT_BODY" | grep -oE '[0-9]+' | head -1 || echo "")
+          fi
+          echo "target_comment_id=$TARGET_ID" >> $GITHUB_OUTPUT
+          echo "Resolved: PR #${PR_NUM}, head=${HEAD_REF}, fork=${IS_FORK}, target_comment=${TARGET_ID}"
+
+      - name: Skip if fork PR (cannot push to fork branch)
+        if: steps.pr-info.outputs.is_fork == 'true'
+        run: echo "Fork PR — cannot push auto-fix to fork branch. Skipping."
+
+      - name: Checkout PR branch
+        if: steps.pr-info.outputs.is_fork == 'false' && steps.pr-info.outputs.head_ref != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr-info.outputs.head_ref }}
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        if: steps.pr-info.outputs.is_fork == 'false'
+        with:
+          python-version: '3.11'
+
+      - name: Configure git identity
+        if: steps.pr-info.outputs.is_fork == 'false'
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+
+      - name: Checkout review-data branch
+        if: steps.pr-info.outputs.is_fork == 'false'
+        run: |
+          if git fetch origin review-data --depth=1 2>/dev/null; then
+            git worktree add /tmp/review-data-worktree origin/review-data
+          else
+            echo "review-data branch not found — cannot load finding. Skipping."
+            exit 0
+          fi
+
+      - uses: google-github-actions/auth@v2
+        if: steps.pr-info.outputs.is_fork == 'false'
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+        if: steps.pr-info.outputs.is_fork == 'false'
+
+      - name: Generate and apply fix
+        id: apply-fix
+        if: steps.pr-info.outputs.is_fork == 'false' && steps.pr-info.outputs.target_comment_id != ''
+        env:
+          TARGET_COMMENT_ID: ${{ steps.pr-info.outputs.target_comment_id }}
+          DATA_DIR: /tmp/review-data-worktree/review-data
+        run: |
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          GCP_PROJECT="${GCP_PROJECT:-$GOOGLE_CLOUD_PROJECT}"
+          ACCESS_TOKEN="$ACCESS_TOKEN" GCP_PROJECT="$GCP_PROJECT" python3 .github/scripts/apply_ai_fix.py
+
+      - name: Commit and push fix to PR branch
+        id: commit-fix
+        if: steps.apply-fix.outputs.fix_applied == 'true'
+        env:
+          FIX_EXPLANATION: ${{ steps.apply-fix.outputs.fix_explanation }}
+          FIX_FILE: ${{ steps.apply-fix.outputs.fix_file }}
+          HEAD_REF: ${{ steps.pr-info.outputs.head_ref }}
+          PR_NUM: ${{ steps.pr-info.outputs.pr_num }}
+        run: |
+          git add -- "${FIX_FILE}"
+          if git diff --cached --quiet; then
+            echo "No file changes to commit — fix may have been a no-op"
+            echo "fix_committed=false" >> $GITHUB_OUTPUT
+          else
+            git commit -m "fix(ai-review): ${FIX_EXPLANATION} (auto-fix for PR #${PR_NUM})"
+            git push origin HEAD:"${HEAD_REF}" || \
+              (git pull --rebase origin "${HEAD_REF}" && git push origin HEAD:"${HEAD_REF}")
+            echo "fix_committed=true" >> $GITHUB_OUTPUT
+            echo "fix_sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Annotate AI finding comment with fix commit
+        if: steps.commit-fix.outputs.fix_committed == 'true'
+        uses: actions/github-script@v7
+        env:
+          TARGET_COMMENT_ID: ${{ steps.pr-info.outputs.target_comment_id }}
+          FIX_SHA: ${{ steps.commit-fix.outputs.fix_sha }}
+          FIX_EXPLANATION: ${{ steps.apply-fix.outputs.fix_explanation }}
+        with:
+          script: |
+            const commentId = parseInt(process.env.TARGET_COMMENT_ID);
+            const sha = process.env.FIX_SHA;
+            const explanation = process.env.FIX_EXPLANATION;
+            if (!commentId || !sha) { console.log('Missing comment ID or SHA — skipping annotation'); return; }
+
+            const { data: comment } = await github.rest.pulls.getReviewComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: commentId,
+            });
+
+            if (comment.body.includes('Auto-fix applied')) {
+              console.log('Fix note already present on comment — skipping');
+              return;
+            }
+
+            const newBody = comment.body + `\n\n---\n🔧 **Auto-fix applied in commit \`${sha}\`** — ${explanation}`;
+            await github.rest.pulls.updateReviewComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: commentId,
+              body: newBody,
+            });
+            console.log(`Annotated comment ${commentId} with fix commit ${sha}`);
+
+  detect-fixes:
+    name: Detect Accepted Fixes
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout main repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Configure git identity
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+
+      - name: Checkout review-data branch
+        id: checkout-review-data
+        run: |
+          if git fetch origin review-data --depth=1 2>/dev/null; then
+            git worktree add /tmp/review-data-worktree origin/review-data
+            echo "found=true" >> $GITHUB_OUTPUT
+          else
+            echo "review-data branch not found — nothing to check"
+            echo "found=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Detect fixes for accepted findings
+        if: steps.checkout-review-data.outputs.found == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DATA_DIR: /tmp/review-data-worktree/review-data
+        run: |
+          python3 .github/scripts/detect_accepted_fixes.py
+
+      - name: Commit fix annotations
+        if: steps.checkout-review-data.outputs.found == 'true'
+        run: |
+          cd /tmp/review-data-worktree
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No fix annotations to commit"
+          else
+            git commit -m "Annotate accepted fix detections for PR #${{ github.event.pull_request.number }}"
+            git push origin HEAD:review-data || \
+              (git pull --rebase origin review-data && git push origin HEAD:review-data)
+          fi

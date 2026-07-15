@@ -1,0 +1,85 @@
+name: CI Agent - Workflow Status Checker
+
+on:
+  schedule:
+    - cron: '0 * * * *'   # every hour
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  issues: write
+
+jobs:
+  check-workflow-runs:
+    name: Check Last 3 Workflow Runs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch last 3 workflow runs
+        id: fetch-runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "## CI Agent - Workflow Run Status Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| # | Workflow | Status | Conclusion | Branch | Triggered | Date |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|----------|--------|------------|--------|-----------|------|" >> $GITHUB_STEP_SUMMARY
+
+          RUNS=$(gh api \
+            -H "Accept: application/vnd.github+json" \
+            /repos/${{ github.repository }}/actions/runs \
+            --jq '.workflow_runs[:3] | .[] | [
+              .id,
+              .name,
+              .status,
+              (.conclusion // "in_progress"),
+              .head_branch,
+              .event,
+              .created_at[:10]
+            ] | @tsv')
+
+          FAILED=0
+          REPORT=""
+
+          while IFS=$'\t' read -r id name status conclusion branch event date; do
+            ICON="✅"
+            if [[ "$conclusion" == "failure" ]]; then
+              ICON="❌"
+              FAILED=1
+            elif [[ "$conclusion" == "in_progress" || "$status" == "in_progress" ]]; then
+              ICON="🔄"
+            elif [[ "$conclusion" == "cancelled" ]]; then
+              ICON="⚠️"
+            fi
+
+            echo "| $ICON | $name | $status | $conclusion | $branch | $event | $date |" >> $GITHUB_STEP_SUMMARY
+            REPORT+="- $ICON \`$name\` — **$conclusion** on \`$branch\` ($date)\n"
+          done <<< "$RUNS"
+
+          echo "failed=$FAILED" >> $GITHUB_OUTPUT
+          echo "report<<EOF" >> $GITHUB_OUTPUT
+          printf '%b' "$REPORT" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Open issue on failure
+        if: steps.fetch-runs.outputs.failed == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXISTING=$(gh issue list \
+            --repo "${{ github.repository }}" \
+            --label "ci-failure" \
+            --state open \
+            --json number \
+            --jq '.[0].number')
+
+          BODY="### CI Agent detected a failed workflow run\n\n${{ steps.fetch-runs.outputs.report }}\n\n_Auto-created by CI Agent on $(date -u '+%Y-%m-%d %H:%M UTC')_"
+
+          if [[ -n "$EXISTING" ]]; then
+            echo "Issue #$EXISTING already open — skipping duplicate creation."
+          else
+            gh issue create \
+              --repo "${{ github.repository }}" \
+              --title "CI Failure Detected — $(date -u '+%Y-%m-%d %H:%M UTC')" \
+              --body "$(printf '%b' "$BODY")" \
+              --label "ci-failure"
+          fi

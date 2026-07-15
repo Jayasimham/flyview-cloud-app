@@ -1,0 +1,147 @@
+name: CI Coach
+
+on:
+  schedule:
+    - cron: '35 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  pull-requests: write
+  issues: write
+  contents: read
+  actions: read
+
+jobs:
+  coach:
+    runs-on: ubuntu-latest
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Gather workflow data
+        id: data
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const since = new Date();
+            since.setDate(since.getDate() - 7);
+
+            const runs = await github.rest.actions.listWorkflowRunsForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 50,
+              created: `>${since.toISOString()}`,
+            });
+
+            const durations = runs.data.workflow_runs
+              .filter(r => r.conclusion && r.updated_at && r.run_started_at)
+              .map(r => ({
+                workflow: r.name,
+                duration_seconds: Math.floor((new Date(r.updated_at) - new Date(r.run_started_at)) / 1000),
+                conclusion: r.conclusion,
+                created_at: r.created_at,
+              }))
+              .sort((a, b) => b.duration_seconds - a.duration_seconds)
+              .slice(0, 20);
+
+            core.setOutput('DURATIONS', JSON.stringify(durations));
+
+      - name: Read workflow YAML files
+        id: workflows
+        run: |
+          WORKFLOW_CONTENT=""
+          for f in .github/workflows/*.yaml .github/workflows/*.yml; do
+            if [ -f "$f" ]; then
+              NAME=$(basename "$f")
+              CONTENT=$(head -50 "$f" 2>/dev/null || echo "")
+              WORKFLOW_CONTENT="${WORKFLOW_CONTENT}\n\n### ${NAME}\n\`\`\`yaml\n${CONTENT}\n\`\`\`"
+            fi
+          done
+          WORKFLOW_CONTENT=$(echo "$WORKFLOW_CONTENT" | head -c 4000)
+          {
+            echo 'WORKFLOW_CONTENT<<WFEOF'
+            printf "%b" "$WORKFLOW_CONTENT"
+            echo 'WFEOF'
+          } >> $GITHUB_OUTPUT
+
+      - name: Call Claude for CI coaching
+        id: claude
+        env:
+          WORKFLOW_CONTENT: ${{ steps.workflows.outputs.WORKFLOW_CONTENT }}
+        run: |
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          GCP_PROJECT="${GCP_PROJECT:-$GOOGLE_CLOUD_PROJECT}"
+          DURATIONS='${{ steps.data.outputs.DURATIONS }}'
+
+          PROMPT="You are a CI/CD efficiency expert reviewing a React 18/TypeScript micro-frontend (flyview-cloud-app) using npm, Vite, ESLint, and Module Federation. Review these GitHub Actions workflows and recent run times from the past 7 days.
+
+          Recent workflow run durations (sorted slowest first):
+          ${DURATIONS}
+
+          Workflow YAML snippets:
+          ${WORKFLOW_CONTENT}
+
+          Identify and report on:
+          1. Slow jobs that could be parallelized
+          2. Missing caching opportunities (npm cache, ESLint cache, Vite build cache, Module Federation remote fetch)
+          3. Redundant steps or checks (especially duplicate npm ci across jobs)
+          4. Inefficient Node.js/npm environment setup (use actions/setup-node cache: 'npm' for automatic npm cache)
+          5. TypeScript compilation and ESLint optimization (--cache flags, incremental builds)
+          6. Any other quick wins specific to Vite/React micro-frontend projects
+
+          Provide a weekly optimization report with specific actionable YAML snippets sorted by estimated time savings."
+
+          PROMPT="$PROMPT" python3 -c "import json,os; open('/tmp/payload.json','w').write(json.dumps({'anthropic_version':'vertex-2023-10-16','max_tokens':2048,'messages':[{'role':'user','content':os.environ['PROMPT']}]}))"
+
+          HTTP_STATUS=$(curl -s -w "%{http_code}" -o /tmp/coach_response.json -X POST \
+            "https://${GCP_LOCATION}-aiplatform.googleapis.com/v1/projects/${GCP_PROJECT}/locations/${GCP_LOCATION}/publishers/anthropic/models/${CLAUDE_MODEL}:rawPredict" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/payload.json 2>/dev/null || echo "000")
+          echo "Vertex AI HTTP Status: $HTTP_STATUS"
+          if [ "$HTTP_STATUS" != "200" ]; then
+            python3 -c "import json; d=json.load(open('/tmp/coach_response.json')); e=d.get('error',{}); print('GCP error:', e.get('status','?'), '-', e.get('message','')[:400])" 2>/dev/null || cat /tmp/coach_response.json | head -c 400
+          fi
+          RESPONSE=$(cat /tmp/coach_response.json 2>/dev/null || echo "{}")
+
+          TEXT=$(RESPONSE="$RESPONSE" python3 -c "import json,os,sys;r=json.loads((os.environ.get('RESPONSE') or '{}'));sys.stdout.write(r.get('content',[{}])[0].get('text','_Claude unavailable_'))")
+
+          {
+            echo 'TEXT<<CLAUDEEOF'
+            echo "$TEXT"
+            echo 'CLAUDEEOF'
+          } >> $GITHUB_OUTPUT
+
+      - name: Create CI coach issue
+        env:
+          CLAUDE_TEXT: ${{ steps.claude.outputs.TEXT }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const date = new Date().toISOString().split('T')[0];
+            const title = `⚡ Weekly CI Coach Report - ${date}`;
+            const body = `## ⚡ Weekly CI Coach Report\n\n*Generated on ${date}*\n\n${process.env.CLAUDE_TEXT}\n\n---\n*CI Coach powered by Claude via GCP Vertex AI*`;
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: ['ci-improvement'],
+            }).catch(() => github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+            }));

@@ -1,0 +1,77 @@
+name: Repo Context Updater
+
+# Scans the repository and writes repo-context.json to the review-data branch.
+# Runs on every push to main/develop that touches src/ code so Claude always
+# has an up-to-date picture of high-risk files and recurring anti-patterns.
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'src/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: review-data-write
+  cancel-in-progress: false
+
+jobs:
+  update-context:
+    name: Update Repo Context
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Configure git identity
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+
+      - name: Checkout or initialise review-data branch
+        run: |
+          if git fetch origin review-data --depth=1 2>/dev/null; then
+            git worktree add /tmp/review-data-worktree origin/review-data
+          else
+            echo "Creating review-data branch"
+            git worktree add --orphan -b review-data /tmp/review-data-worktree
+          fi
+
+      - name: Ensure data files exist
+        run: |
+          python3 .github/scripts/init_review_data.py /tmp/review-data-worktree/review-data
+
+      - name: Build repo context
+        env:
+          DATA_DIR: /tmp/review-data-worktree/review-data
+          REPO_ROOT: ${{ github.workspace }}
+        run: |
+          python3 .github/scripts/repo_context_builder.py
+
+      - name: Commit and push to review-data
+        run: |
+          cd /tmp/review-data-worktree
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Update repo context (push to ${{ github.ref_name }})"
+            git push origin HEAD:review-data || \
+              (git pull --rebase origin review-data && git push origin HEAD:review-data)
+          fi
+
+      - name: Summary
+        run: |
+          echo "### Repo Context Updated" >> $GITHUB_STEP_SUMMARY
+          echo "Branch: \`${{ github.ref_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "Commit: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY

@@ -1,0 +1,93 @@
+name: Contribution Guidelines Checker
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main, develop]
+
+permissions:
+  pull-requests: write
+  contents: read
+
+jobs:
+  check-guidelines:
+    runs-on: ubuntu-latest
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Gather PR context into temp files
+        run: |
+          BASE_REF="${{ github.base_ref }}"
+          cp docs/CONTRIBUTING.md /tmp/contributing.md 2>/dev/null || \
+            cp CONTRIBUTING.md /tmp/contributing.md 2>/dev/null || \
+            echo "No CONTRIBUTING.md found." > /tmp/contributing.md
+          git log --oneline "origin/${BASE_REF}...HEAD" 2>/dev/null | head -50 > /tmp/commits.txt || echo "No commits." > /tmp/commits.txt
+          git diff --name-only "origin/${BASE_REF}...HEAD" 2>/dev/null | head -100 > /tmp/changed.txt || echo "No files changed." > /tmp/changed.txt
+
+      - name: Call Claude for guidelines check
+        id: claude
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BRANCH: ${{ github.head_ref }}
+        run: |
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          GCP_PROJECT="${GCP_PROJECT:-$GOOGLE_CLOUD_PROJECT}"
+
+          PR_TITLE="$PR_TITLE" PR_BODY="$PR_BODY" PR_BRANCH="$PR_BRANCH" python3 .github/scripts/contrib_check_build.py
+
+          HTTP_STATUS=$(curl -s -w "%{http_code}" -o /tmp/vertex_response.json -X POST \
+            "https://${GCP_LOCATION}-aiplatform.googleapis.com/v1/projects/${GCP_PROJECT}/locations/${GCP_LOCATION}/publishers/anthropic/models/${CLAUDE_MODEL}:rawPredict" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/payload.json 2>/dev/null || echo "000")
+          echo "Vertex AI HTTP Status: $HTTP_STATUS"
+          if [ "$HTTP_STATUS" != "200" ]; then
+            python3 -c "import json; d=json.load(open('/tmp/vertex_response.json')); e=d.get('error',{}); print('GCP error:', e.get('status','?'), '-', e.get('message','')[:400])" 2>/dev/null || cat /tmp/vertex_response.json | head -c 400
+          fi
+
+          HTTP_STATUS="$HTTP_STATUS" python3 -c "import json,os; r=json.loads(open('/tmp/vertex_response.json').read() if os.path.exists('/tmp/vertex_response.json') else '{}'); text=r.get('content',[{}])[0].get('text') or f'⚠️ Claude review unavailable (HTTP {os.environ[\"HTTP_STATUS\"]})'; open('/tmp/review.txt','w').write(text); print('Preview:',text[:200])"
+
+      - name: Post or update PR comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const review = fs.readFileSync('/tmp/review.txt', 'utf8');
+            const body = `## 📋 Contribution Guidelines Check\n\n${review}\n\n---\n*Powered by Claude via GCP Vertex AI*`;
+            const marker = 'Contribution Guidelines Check';
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const existing = comments.find(c => c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                comment_id: existing.id, body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number, body,
+              });
+            }

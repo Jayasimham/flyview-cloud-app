@@ -1,0 +1,71 @@
+name: Backfill PR Scores
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: review-data-write
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    name: Backfill PR Scores
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Configure git identity
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+
+      - name: Checkout review-data branch
+        run: |
+          if git fetch origin review-data --depth=1 2>/dev/null; then
+            git worktree add /tmp/review-data-worktree origin/review-data
+          else
+            echo "review-data branch not found — nothing to backfill"
+            exit 1
+          fi
+
+      - name: Backfill PR scores
+        env:
+          REPO: ${{ github.repository }}
+          DATA_DIR: /tmp/review-data-worktree/review-data
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 .github/scripts/backfill_pr_scores.py
+
+      - name: Regenerate INSIGHTS.md
+        env:
+          DATA_DIR: /tmp/review-data-worktree/review-data
+          OUTPUT: /tmp/review-data-worktree/INSIGHTS.md
+          REPO: ${{ github.repository }}
+        run: |
+          python3 .github/scripts/generate_insights.py
+
+      - name: Commit and push to review-data
+        run: |
+          cd /tmp/review-data-worktree
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Backfill historical PR scores and regenerate INSIGHTS.md"
+            git push origin HEAD:review-data || \
+              (git pull --rebase origin review-data && git push origin HEAD:review-data)
+          fi

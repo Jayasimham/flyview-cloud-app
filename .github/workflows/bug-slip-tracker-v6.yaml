@@ -1,0 +1,179 @@
+name: Bug Slip Tracker
+
+on:
+  issues:
+    types: [closed]
+  pull_request:
+    types: [opened]
+
+permissions:
+  issues: write
+  pull-requests: write
+  contents: write
+
+concurrency:
+  group: "bug-slip-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event.issue.number }}"
+  cancel-in-progress: false
+
+jobs:
+  track-slip:
+    name: Track Bug Slip / Rejection
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'issues' &&
+       github.event.action == 'closed' &&
+       contains(github.event.issue.labels.*.name, 'bug') &&
+       github.event.issue.state_reason == 'not_planned') ||
+      (github.event_name == 'pull_request' &&
+       github.event.action == 'opened')
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - name: Checkout main repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Configure git identity
+        run: |
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+
+      - name: Resolve event context
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            PR_BODY=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}" \
+              --jq '.body // ""')
+
+            LINKED_ISSUE=$(echo "$PR_BODY" | grep -oiP '(closes|fixes|resolves)\s+#\K[0-9]+' | head -1)
+
+            if [ -z "$LINKED_ISSUE" ]; then
+              echo "No linked issue in PR body -- skipping slip detection"
+              echo "skip=true" >> $GITHUB_OUTPUT
+              exit 0
+            fi
+
+            ISSUE_DATA=$(gh api "repos/${{ github.repository }}/issues/$LINKED_ISSUE") || {
+              echo "Failed to fetch issue #$LINKED_ISSUE -- skipping"
+              echo "skip=true" >> $GITHUB_OUTPUT
+              exit 0
+            }
+            HAS_BUG=$(echo "$ISSUE_DATA" | jq -r '[.labels[].name] | contains(["bug"])')
+            if [ "$HAS_BUG" != "true" ]; then
+              echo "Issue #$LINKED_ISSUE does not have 'bug' label -- skipping"
+              echo "skip=true" >> $GITHUB_OUTPUT
+              exit 0
+            fi
+
+            ISSUE_TITLE=$(echo "$ISSUE_DATA" | jq -r '.title')
+            echo "$ISSUE_DATA" | jq -r '.body // ""' > /tmp/linked_issue_body.txt
+            echo "ISSUE_BODY_FILE=/tmp/linked_issue_body.txt" >> $GITHUB_ENV
+            echo "ISSUE_TITLE_PR=$ISSUE_TITLE"                >> $GITHUB_ENV
+
+            echo "issue_number=$LINKED_ISSUE"                             >> $GITHUB_OUTPUT
+            echo "fix_pr_number=${{ github.event.pull_request.number }}"  >> $GITHUB_OUTPUT
+            echo "skip=false"                                              >> $GITHUB_OUTPUT
+          else
+            echo "issue_number=${{ github.event.issue.number }}" >> $GITHUB_OUTPUT
+            echo "fix_pr_number=0"                               >> $GITHUB_OUTPUT
+            echo "skip=false"                                    >> $GITHUB_OUTPUT
+          fi
+
+      - name: Checkout review-data branch
+        id: checkout-data
+        if: steps.resolve.outputs.skip != 'true'
+        run: |
+          if git fetch origin review-data --depth=1 2>/dev/null; then
+            git worktree add /tmp/review-data-worktree origin/review-data
+            echo "found=true" >> $GITHUB_OUTPUT
+          else
+            echo "review-data branch not found -- skipping"
+            echo "found=false" >> $GITHUB_OUTPUT
+          fi
+
+      - uses: google-github-actions/auth@v2
+        if: steps.resolve.outputs.skip != 'true' && steps.checkout-data.outputs.found == 'true'
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+        if: steps.resolve.outputs.skip != 'true' && steps.checkout-data.outputs.found == 'true'
+
+      - name: Determine event type
+        id: event-type
+        if: steps.resolve.outputs.skip != 'true' && steps.checkout-data.outputs.found == 'true'
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "event_type=bug_fix_pr_opened" >> $GITHUB_OUTPUT
+          else
+            echo "event_type=bug_rejected" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run slip detector
+        if: steps.resolve.outputs.skip != 'true' && steps.checkout-data.outputs.found == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ steps.resolve.outputs.issue_number }}
+          ISSUE_TITLE: ${{ github.event_name == 'pull_request' && env.ISSUE_TITLE_PR || github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          FIX_PR_NUMBER: ${{ steps.resolve.outputs.fix_pr_number }}
+          EVENT_TYPE: ${{ steps.event-type.outputs.event_type }}
+          DATA_DIR: /tmp/review-data-worktree/review-data
+          GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+          CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+        run: |
+          if [ -n "$ISSUE_BODY_FILE" ] && [ -f "$ISSUE_BODY_FILE" ]; then
+            export ISSUE_BODY=$(cat "$ISSUE_BODY_FILE")
+            echo "Loaded ISSUE_BODY from $ISSUE_BODY_FILE (${#ISSUE_BODY} chars)"
+          fi
+
+          if [ "${{ github.event_name }}" = "issues" ]; then
+            sleep 60
+            ISSUE_DATA=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.issue.number }}")
+            ISSUE_STATE=$(echo "$ISSUE_DATA" | jq -r '.state')
+            HAS_INFO_LABEL=$(echo "$ISSUE_DATA" | jq -r '.labels[].name' | grep -c "needs-more-info" || true)
+            EVENT_TYPE="${{ steps.event-type.outputs.event_type }}"
+            if [ "$EVENT_TYPE" = "bug_filed" ]; then
+              if [ "$ISSUE_STATE" = "closed" ] || [ "$HAS_INFO_LABEL" -gt "0" ]; then
+                echo "Issue was closed or labelled needs-more-info -- skipping slip detection."
+                exit 0
+              fi
+            else
+              if [ "$HAS_INFO_LABEL" -gt "0" ]; then
+                echo "Issue has needs-more-info label -- skipping."
+                exit 0
+              fi
+            fi
+          fi
+          python3 .github/scripts/bug_slip_detector.py
+
+      - name: Commit slip data
+        if: steps.resolve.outputs.skip != 'true' && steps.checkout-data.outputs.found == 'true'
+        run: |
+          cd /tmp/review-data-worktree
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No slip data changes to commit"
+          else
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              MSG="Record bug slip for PR #${{ github.event.pull_request.number }} (issue #${{ steps.resolve.outputs.issue_number }})"
+            else
+              MSG="Record bug slip for issue #${{ github.event.issue.number }}"
+            fi
+            git commit -m "$MSG"
+            git push origin HEAD:review-data || \
+              (git pull --rebase origin review-data && git push origin HEAD:review-data)
+          fi

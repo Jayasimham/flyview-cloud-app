@@ -1,0 +1,128 @@
+name: Issue Triage
+
+on:
+  issues:
+    types: [opened, reopened]
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    env:
+      GCP_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+      GCP_LOCATION: ${{ vars.GCP_LOCATION || 'us-east5' }}
+      CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-4-6' }}
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Call Claude for triage
+        id: claude
+        env:
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          GCP_PROJECT="${GCP_PROJECT:-$GOOGLE_CLOUD_PROJECT}"
+
+          PROMPT="You are an issue triage bot for flyview-cloud-app, a React 18/TypeScript micro-frontend using Module Federation (port 9001), TanStack Query, i18next (en-US, ar-SA, vi-VN), Zustand, and Axios. It integrates with flyviewHostApp (port 9000) and flyview-ms-cloud-gcp (port 3000). Triage this issue:
+
+          Title: ${ISSUE_TITLE}
+          Body: ${ISSUE_BODY}
+
+          Determine:
+          1. Is this spam?
+          2. Type: bug/feature/question/task
+          3. Suggested labels from this list only: [bug, enhancement, question, documentation, help wanted, good first issue, invalid, wontfix, duplicate]
+          4. Priority: high/medium/low
+          5. Short triage summary (1-2 sentences)
+          6. Does it need more information from the reporter?
+
+          Return ONLY valid JSON in exactly this format, no extra text:
+          {\"is_spam\": false, \"type\": \"bug\", \"labels\": [\"bug\"], \"priority\": \"medium\", \"summary\": \"short summary here\", \"needs_more_info\": false}"
+
+          PROMPT="$PROMPT" python3 -c "import json,os; open('/tmp/payload.json','w').write(json.dumps({'anthropic_version':'vertex-2023-10-16','max_tokens':512,'messages':[{'role':'user','content':os.environ['PROMPT']}]}))"
+
+          RESPONSE=$(curl -sf -X POST \
+            "https://${GCP_LOCATION}-aiplatform.googleapis.com/v1/projects/${GCP_PROJECT}/locations/${GCP_LOCATION}/publishers/anthropic/models/${CLAUDE_MODEL}:rawPredict" \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/payload.json) || RESPONSE=""
+
+          TEXT=$(RESPONSE="$RESPONSE" python3 -c "import json,os,sys;r=json.loads((os.environ.get('RESPONSE') or '{}'));sys.stdout.write(r.get('content',[{}])[0].get('text','_Claude unavailable_'))")
+
+          {
+            echo 'TEXT<<CLAUDEEOF'
+            echo "$TEXT"
+            echo 'CLAUDEEOF'
+          } >> $GITHUB_OUTPUT
+
+      - name: Apply labels and post triage comment
+        uses: actions/github-script@v7
+        env:
+          TRIAGE_TEXT: ${{ steps.claude.outputs.TEXT }}
+        with:
+          script: |
+            const triageText = process.env.TRIAGE_TEXT || '';
+            let triage = null;
+
+            try {
+              const jsonMatch = triageText.match(/\{[\s\S]*\}/);
+              if (jsonMatch) triage = JSON.parse(jsonMatch[0]);
+            } catch (e) {
+              console.log('Failed to parse triage JSON:', e.message);
+            }
+
+            if (!triage) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: `## 🏷️ Issue Triage\n\n_Claude was unable to triage this issue automatically. Please triage manually._\n\n---\n*Powered by Claude via GCP Vertex AI*`,
+              });
+              return;
+            }
+
+            if (triage.labels && triage.labels.length > 0) {
+              try {
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: context.issue.number,
+                  labels: triage.labels,
+                });
+              } catch (e) {
+                console.log('Failed to apply labels:', e.message);
+              }
+            }
+
+            const priorityEmoji = triage.priority === 'high' ? '🔴' : triage.priority === 'medium' ? '🟡' : '🟢';
+            const typeEmoji = triage.type === 'bug' ? '🐛' : triage.type === 'feature' ? '✨' : triage.type === 'question' ? '❓' : '📋';
+            const comment = `## 🏷️ Issue Triage\n\n| Field | Value |\n|-------|-------|\n| Type | ${typeEmoji} ${triage.type} |\n| Priority | ${priorityEmoji} ${triage.priority} |\n| Labels | ${(triage.labels || []).join(', ')} |\n| Needs More Info | ${triage.needs_more_info ? '⚠️ Yes' : '✅ No'} |\n\n**Summary:** ${triage.summary}\n\n---\n*Powered by Claude via GCP Vertex AI*`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: comment,
+            });
+
+            if (triage.is_spam) {
+              try {
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: context.issue.number, labels: ['invalid'],
+                });
+              } catch (e) {}
+              await github.rest.issues.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number,
+                state: 'closed', state_reason: 'not_planned',
+              });
+            }
