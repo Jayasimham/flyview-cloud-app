@@ -1,0 +1,11 @@
+{
+  "version": "1.0",
+  "slips": [],
+  "total_slips": 0,
+  "slip_rate": null,
+  "slip_grade_breakdown": {
+    "A": 0,
+    "B": 0,
+    "C": 0
+  }
+}

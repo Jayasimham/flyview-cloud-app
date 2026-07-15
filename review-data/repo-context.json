@@ -1,0 +1,62 @@
+{
+  "version": "1.0",
+  "generated_at": "2026-07-15T10:09:10.344840+00:00",
+  "pages": [
+    {
+      "file": "src/pages/Accounts/index.tsx",
+      "exports": [
+        "AccountsPage"
+      ],
+      "uses_tanstack_query": true,
+      "uses_i18n": true,
+      "uses_zustand": false,
+      "line_count": 165
+    },
+    {
+      "file": "src/pages/ComingSoon/index.tsx",
+      "exports": [
+        "ComingSoon"
+      ],
+      "uses_tanstack_query": false,
+      "uses_i18n": false,
+      "uses_zustand": false,
+      "line_count": 37
+    },
+    {
+      "file": "src/pages/Findings/index.tsx",
+      "exports": [
+        "FindingsPage"
+      ],
+      "uses_tanstack_query": true,
+      "uses_i18n": true,
+      "uses_zustand": false,
+      "line_count": 175
+    },
+    {
+      "file": "src/apps/main-app.tsx",
+      "exports": [
+        "FlyviewCloudApp"
+      ],
+      "uses_tanstack_query": false,
+      "uses_i18n": true,
+      "uses_zustand": false,
+      "line_count": 48
+    }
+  ],
+  "routes": [],
+  "high_risk_files": [],
+  "top_anti_patterns": [],
+  "tech_stack": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "@tanstack/react-query": "^5.94.5",
+    "i18next": "^24.2.3",
+    "react-i18next": "^15.7.4",
+    "zustand": "^5.0.12",
+    "axios": "^1.13.6",
+    "vite": "^7.3.5",
+    "typescript": "~5.8.3",
+    "@module-federation/vite": "^1.16.2",
+    "tailwindcss": "^3.4.19"
+  }
+}
